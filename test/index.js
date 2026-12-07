@@ -1,5 +1,6 @@
 var test = require('tape')
 var rimraf = require('rimraf')
+var mkdirp = require('mkdirp-classic')
 var tar = require('../index')
 var tarStream = require('tar-stream')
 var path = require('path')
@@ -343,4 +344,372 @@ test('no abs hardlink targets', function (t) {
         t.end()
       })
     })
+})
+
+test('symlink can not escape through another symlink', function (t) {
+  if (win32) { // no symlink support on win32 currently
+    t.plan(1)
+    t.ok(true)
+    return
+  }
+
+  t.plan(4)
+
+  var out = path.join(__dirname, 'fixtures', 'copy', 'symlink-escape', 'out')
+  var secret = path.join(__dirname, 'fixtures', 'copy', 'symlink-escape', 'secret.txt')
+  var links = { s1: '.', s2: 's1/../secret.txt' }
+
+  run(['s1', 's2'], function () { // s1 -> . first, then s2 -> s1/../secret.txt
+    run(['s2', 's1'], function () {}) // same, but the helper link is added afterwards
+  })
+
+  function run (order, cb) {
+    rimraf.sync(path.dirname(out))
+    mkdirp.sync(out)
+    fs.writeFileSync(secret, 'secret')
+
+    var s = tarStream.pack()
+    s.entry({ name: order[0], type: 'symlink', linkname: links[order[0]] })
+    s.entry({ name: order[1], type: 'symlink', linkname: links[order[1]] })
+    s.finalize()
+
+    s.pipe(tar.extract(out))
+      .on('error', function (err) {
+        t.ok(/is not a valid symlink/i.test(err.message), order.join(', '))
+        t.throws(function () {
+          fs.readFileSync(path.join(out, 's2'))
+        }, 'can not read outside file')
+        cb()
+      })
+      .on('finish', function () {
+        t.fail('should not extract ' + order.join(', '))
+        t.throws(function () {
+          fs.readFileSync(path.join(out, 's2'))
+        }, 'can not read outside file')
+        cb()
+      })
+  }
+})
+
+test('can not write outside through a chained symlink', function (t) {
+  if (win32) { // no symlink support on win32 currently
+    t.plan(1)
+    t.ok(true)
+    return
+  }
+
+  t.plan(2)
+
+  var out = path.join(__dirname, 'fixtures', 'copy', 'symlink-escape-write', 'out')
+  var victim = path.join(__dirname, 'fixtures', 'copy', 'symlink-escape-write', 'victim.txt')
+
+  rimraf.sync(path.dirname(out))
+  mkdirp.sync(out)
+  fs.writeFileSync(victim, 'original')
+
+  var s = tarStream.pack()
+  s.entry({ name: 's1', type: 'symlink', linkname: '.' })
+  s.entry({ name: 's2', type: 'symlink', linkname: 's1/../victim.txt' })
+  s.entry({ name: 's2', type: 'file' }, 'overwritten')
+  s.finalize()
+
+  s.pipe(tar.extract(out))
+    .on('error', function (err) {
+      t.ok(/is not a valid symlink/i.test(err.message), err.message)
+      t.same(fs.readFileSync(victim, 'utf-8'), 'original', 'outside file untouched')
+    })
+    .on('finish', function () {
+      t.fail('should not extract')
+      t.same(fs.readFileSync(victim, 'utf-8'), 'original', 'outside file untouched')
+    })
+})
+
+test('do not follow a pre-existing symlink chain', function (t) {
+  if (win32) { // no symlink support on win32 currently
+    t.plan(1)
+    t.ok(true)
+    return
+  }
+
+  t.plan(2)
+
+  var out = path.join(__dirname, 'fixtures', 'copy', 'symlink-chain')
+  var outside = path.join(__dirname, 'fixtures', 'copy', 'symlink-chain-outside')
+
+  rimraf.sync(out)
+  rimraf.sync(outside)
+  mkdirp.sync(out)
+  mkdirp.sync(outside)
+  fs.symlinkSync(outside, path.join(out, 'shared')) // pre-existing external symlink
+
+  var s = tarStream.pack()
+  s.entry({ name: 'newlink', type: 'symlink', linkname: 'shared/secret.txt' })
+  s.finalize()
+
+  s.pipe(tar.extract(out))
+    .on('error', function (err) {
+      t.ok(/is not a valid symlink/i.test(err.message), 'blocked symlink through external chain')
+      t.throws(function () {
+        fs.lstatSync(path.join(out, 'newlink'))
+      }, 'no link created')
+    })
+    .on('finish', function () {
+      t.fail('should not extract')
+      t.throws(function () {
+        fs.lstatSync(path.join(out, 'newlink'))
+      }, 'no link created')
+    })
+})
+
+test('do not extract invalid paths', function (t) {
+  if (win32) { // no symlink support on win32 currently
+    t.plan(1)
+    t.ok(true)
+    return
+  }
+
+  var out = path.join(__dirname, 'fixtures', 'copy', 'invalid-paths')
+
+  var cases = [
+    [{ name: 'a/../b', type: 'file' }, {}, /is not a valid path/],
+    [{ name: '../b', type: 'file' }, {}, /is not a valid path/],
+    [{ name: 'a', type: 'file' }, { map: nullName }, /is not a valid path/],
+    [{ name: 'a', type: 'symlink', linkname: 'b' }, { map: nullLinkname }, /is not a valid symlink/],
+    [{ name: 'a', type: 'link', linkname: 'b' }, { map: nullLinkname }, /is not a valid hardlink/],
+    [{ name: 'a', type: 'link', linkname: 'b/../c' }, {}, /is not a valid hardlink/],
+    [{ name: '.', type: 'file' }, {}, /EISDIR/]
+  ]
+
+  t.plan(cases.length * 2)
+  loop()
+
+  function loop () {
+    if (!cases.length) return
+
+    var c = cases.shift()
+
+    rimraf.sync(out)
+    mkdirp.sync(out)
+
+    var s = tarStream.pack()
+    s.entry(c[0], c[0].type === 'file' ? 'data' : undefined)
+    s.finalize()
+
+    s.pipe(tar.extract(out, c[1]))
+      .on('error', function (err) {
+        t.ok(c[2].test(err.message), err.message)
+        t.same(fs.readdirSync(out), [], 'nothing extracted')
+        loop()
+      })
+      .on('finish', function () {
+        t.fail('should not extract ' + JSON.stringify(c[0]))
+        t.same(fs.readdirSync(out), [], 'nothing extracted')
+        loop()
+      })
+  }
+
+  function nullName (header) {
+    header.name = 'a\0b'
+    return header
+  }
+
+  function nullLinkname (header) {
+    header.linkname = 'b\0c'
+    return header
+  }
+})
+
+test('symlinks with leading .. inside the root still extract', function (t) {
+  if (win32) { // no symlink support on win32 currently
+    t.plan(1)
+    t.ok(true)
+    return
+  }
+
+  var out = path.join(__dirname, 'fixtures', 'copy', 'symlink-leading')
+
+  rimraf.sync(out)
+
+  var s = tarStream.pack()
+  s.entry({ name: 'a/b/file', type: 'file' }, 'data')
+  s.entry({ name: 'a/c/link', type: 'symlink', linkname: '../b/file' })
+  s.finalize()
+
+  s.pipe(tar.extract(out))
+    .on('finish', function () {
+      t.same(fs.readFileSync(path.join(out, 'a', 'c', 'link'), 'utf-8'), 'data')
+      t.end()
+    })
+})
+
+test('do not mkdir or chmod through a pre-existing symlink', function (t) {
+  if (win32) { // no symlink support on win32 currently
+    t.plan(1)
+    t.ok(true)
+    return
+  }
+
+  t.plan(5)
+
+  var out = path.join(__dirname, 'fixtures', 'copy', 'symlink-dir', 'out')
+  var outside = path.join(__dirname, 'fixtures', 'copy', 'symlink-dir', 'outside')
+
+  setup()
+
+  var s = tarStream.pack()
+  s.entry({ name: 'dir/new', type: 'directory' })
+  s.finalize()
+
+  s.pipe(tar.extract(out))
+    .on('error', function (err) {
+      t.ok(/is not a valid path/i.test(err.message))
+      t.same(fs.readdirSync(outside), [], 'nothing created outside')
+      next()
+    })
+    .on('finish', function () {
+      t.fail('should not extract dir/new')
+      t.same(fs.readdirSync(outside), [], 'nothing created outside')
+      next()
+    })
+
+  function next () {
+    setup()
+
+    var mtime = fs.statSync(outside).mtime.getTime()
+
+    var s = tarStream.pack()
+    s.entry({ name: 'dir', type: 'directory', mode: parseInt(777, 8), mtime: new Date(0) })
+    s.finalize()
+
+    s.pipe(tar.extract(out, { umask: 0 }))
+      .on('finish', function () {
+        t.same(fs.statSync(outside).mode & parseInt(777, 8), parseInt(700, 8), 'outside mode untouched')
+        t.same(fs.statSync(outside).mtime.getTime(), mtime, 'outside mtime untouched')
+        t.ok(fs.lstatSync(path.join(out, 'dir')).isDirectory(), 'symlink replaced by a directory')
+      })
+  }
+
+  function setup () {
+    rimraf.sync(path.dirname(out))
+    mkdirp.sync(out)
+    fs.mkdirSync(outside, parseInt(700, 8))
+    fs.chmodSync(outside, parseInt(700, 8))
+    fs.symlinkSync(outside, path.join(out, 'dir'))
+  }
+})
+
+test('invalid links do not remove existing files', function (t) {
+  if (win32) { // no symlink support on win32 currently
+    t.plan(1)
+    t.ok(true)
+    return
+  }
+
+  var out = path.join(__dirname, 'fixtures', 'copy', 'invalid-links')
+
+  var cases = [
+    [{ name: 'keep', type: 'symlink', linkname: '../../outside' }, /is not a valid symlink/],
+    [{ name: 'keep', type: 'link', linkname: 'missing' }, /is not a valid hardlink/]
+  ]
+
+  t.plan(cases.length * 2)
+  loop()
+
+  function loop () {
+    if (!cases.length) return
+
+    var c = cases.shift()
+
+    rimraf.sync(out)
+    mkdirp.sync(out)
+    fs.writeFileSync(path.join(out, 'keep'), 'keep')
+
+    var s = tarStream.pack()
+    s.entry(c[0])
+    s.finalize()
+
+    s.pipe(tar.extract(out))
+      .on('error', function (err) {
+        t.ok(c[1].test(err.message), err.message)
+        t.same(readKeep(), 'keep', 'existing file untouched')
+        loop()
+      })
+      .on('finish', function () {
+        t.fail('should not extract ' + JSON.stringify(c[0]))
+        t.same(readKeep(), 'keep', 'existing file untouched')
+        loop()
+      })
+  }
+
+  function readKeep () {
+    try {
+      return fs.readFileSync(path.join(out, 'keep'), 'utf-8')
+    } catch (err) {
+      return null
+    }
+  }
+})
+
+test('invalid owners are rejected', function (t) {
+  if (win32) { // chown is never used on win32
+    t.plan(1)
+    t.ok(true)
+    return
+  }
+
+  var out = path.join(__dirname, 'fixtures', 'copy', 'invalid-owner')
+
+  var cases = [
+    [{ name: 'file', type: 'file' }, NaN],
+    [{ name: 'file', type: 'file' }, -2],
+    [{ name: 'file', type: 'file' }, 0x100000000],
+    [{ name: 'dir', type: 'directory' }, 1.5]
+  ]
+
+  t.plan(cases.length * 2)
+  loop()
+
+  function loop () {
+    if (!cases.length) return
+
+    var c = cases.shift()
+
+    rimraf.sync(out)
+
+    var s = tarStream.pack()
+    s.entry(c[0], c[0].type === 'file' ? 'data' : undefined)
+    s.finalize()
+
+    var getuid = process.getuid
+    var extract
+    process.getuid = function () { return 0 } // extract only chowns when running as root
+    try {
+      extract = tar.extract(out, { map: badOwner(c[1]) })
+    } finally {
+      process.getuid = getuid
+    }
+
+    s.pipe(extract)
+      .on('error', function (err) {
+        t.ok(/has an invalid owner/.test(err.message), String(c[1]) + ': ' + err.message)
+        t.throws(function () {
+          fs.lstatSync(path.join(out, c[0].name))
+        }, 'nothing extracted')
+        loop()
+      })
+      .on('finish', function () {
+        t.fail(String(c[1]) + ': should not extract with an invalid owner')
+        t.throws(function () {
+          fs.lstatSync(path.join(out, c[0].name))
+        }, 'nothing extracted')
+        loop()
+      })
+  }
+
+  function badOwner (id) {
+    return function (header) {
+      header.uid = id
+      return header
+    }
+  }
 })
